@@ -1,4 +1,4 @@
-"""本机 Codex 项目查找。标准库实现；源数据库始终只读，索引独立保存。"""
+"""本机 Codex 与谷歌反重力（Antigravity）项目查找。标准库实现；源数据库始终只读，索引独立保存。"""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -25,18 +26,25 @@ ROOT = Path(__file__).resolve().parent
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else ROOT
 HOME = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+ANTIGRAVITY_HOME = Path(os.environ.get("ANTIGRAVITY_HOME", str(Path.home() / ".gemini" / "antigravity")))
 OUTPUT = APP_DIR / "outputs"
 DATABASE = OUTPUT / "search.sqlite"
 RUNTIME = OUTPUT / "runtime.json"
 PORT = 0 if FROZEN else 58974  # 便携包使用空闲端口，避免影响其他实例。
 PAGE_SIZE = 50
+VALID_SOURCES = ("all", "codex", "antigravity")
 ID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+_DEFAULT = object()
 
 
 def redact(text: str) -> str:
     # 不读取登录配置；对消息中常见的凭证格式做显示脱敏。
     text = re.sub(r"<oai-mem-citation>.*?</oai-mem-citation>", "", text, flags=re.S)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", "[密钥已隐藏]", text)
+    text = re.sub(
+        r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,})\b",
+        "[密钥已隐藏]",
+        text,
+    )
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~-]{16,}", "Bearer [已隐藏]", text)
     return text.strip()
 
@@ -52,12 +60,26 @@ def query_terms(text: str) -> list[str]:
     return list(dict.fromkeys(a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', text)))[:12]
 
 
+def normalize_source(value: str) -> str:
+    value = (value or "all").strip().lower()
+    return value if value in VALID_SOURCES else "all"
+
+
 def timestamp(value) -> float:
     if isinstance(value, (int, float)):
+        if value > 100_000_000_000_000:
+            return value / 1_000_000_000
         return value / 1000 if value > 100_000_000_000 else value
+    if not value:
+        return 0
+    text = str(value).strip()
+    if not text or text.startswith("0001-"):
+        return 0
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text).replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError):
+        ts = datetime.fromisoformat(text).timestamp()
+        return ts if ts > 0 else 0
+    except (ValueError, TypeError, OSError):
         return 0
 
 
@@ -71,7 +93,11 @@ class ClosingConnection(sqlite3.Connection):
 
 def connect(path=DATABASE, readonly=False):
     path = Path(path).resolve()
-    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10, factory=ClosingConnection) if readonly else sqlite3.connect(path, timeout=10, factory=ClosingConnection)
+    db = (
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10, factory=ClosingConnection)
+        if readonly
+        else sqlite3.connect(path, timeout=10, factory=ClosingConnection)
+    )
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=10000")
     if readonly:
@@ -90,7 +116,8 @@ def initialize(path=DATABASE):
             project TEXT NOT NULL, updated REAL NOT NULL, archived INTEGER NOT NULL,
             favorite INTEGER NOT NULL DEFAULT 0, rollout TEXT NOT NULL,
             native_cursor INTEGER NOT NULL DEFAULT -1, file_offset INTEGER NOT NULL DEFAULT 0,
-            file_signature TEXT NOT NULL DEFAULT '', indexed INTEGER NOT NULL DEFAULT 0);
+            file_signature TEXT NOT NULL DEFAULT '', indexed INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'codex', project_id TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS entries(
             id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, thread_id TEXT NOT NULL,
             role TEXT NOT NULL, phase TEXT NOT NULL, stamp REAL NOT NULL,
@@ -109,17 +136,25 @@ def initialize(path=DATABASE):
             INSERT INTO search(rowid,thread_id,norm) VALUES(new.id,new.thread_id,new.norm);
         END;
         """)
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(threads)")}
+        if "source" not in columns:
+            db.execute("ALTER TABLE threads ADD COLUMN source TEXT NOT NULL DEFAULT 'codex'")
+        if "project_id" not in columns:
+            db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT NOT NULL DEFAULT ''")
+        db.execute("CREATE INDEX IF NOT EXISTS threads_source_updated ON threads(source,updated DESC)")
 
 
 def put_entry(db, thread_id, key, role, text, stamp=0, phase=""):
     text = redact(text)
     if not text or text.startswith(("# AGENTS.md instructions", "<environment_context>", "<permissions instructions>")):
         return
-    db.execute("""INSERT INTO entries(key,thread_id,role,phase,stamp,text,norm) VALUES(?,?,?,?,?,?,?)
+    db.execute(
+        """INSERT INTO entries(key,thread_id,role,phase,stamp,text,norm) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(key) DO UPDATE SET text=excluded.text,norm=excluded.norm,
         role=excluded.role,phase=excluded.phase,stamp=excluded.stamp
         WHERE entries.text!=excluded.text OR entries.stamp!=excluded.stamp""",
-        (thread_id + ":" + key, thread_id, role, phase, stamp, text, normalize(text)))
+        (thread_id + ":" + key, thread_id, role, phase, stamp, text, normalize(text)),
+    )
 
 
 def message_text(item):
@@ -142,7 +177,121 @@ def display_title(title, first):
     return (next((s.strip() for s in source if s.strip()), "未命名聊天"))[:100]
 
 
+def file_uri_to_path(uri: str) -> str:
+    if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+        return ""
+    parsed = urllib.parse.urlsplit(uri)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return ""
+    raw = urllib.parse.unquote(parsed.path or "")
+    if re.match(r"^/[A-Za-z]:", raw):
+        raw = raw[1:]
+    if re.match(r"^[A-Za-z]:", raw):
+        raw = raw[0].upper() + raw[1:]
+        return str(Path(raw))
+    return raw
+
+
+def decode_pbtxt_string(raw: str) -> str:
+    out = bytearray()
+    i, n = 0, len(raw)
+    escapes = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34, "'": 39}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif "0" <= nxt <= "7":
+                j = i + 1
+                while j < min(i + 4, n) and "0" <= raw[j] <= "7":
+                    j += 1
+                out.append(int(raw[i + 1:j], 8) & 0xFF)
+                i = j
+            elif nxt == "x" and i + 3 < n:
+                try:
+                    out.append(int(raw[i + 2:i + 4], 16))
+                    i += 4
+                except ValueError:
+                    out.extend(ch.encode("utf-8"))
+                    i += 1
+            elif nxt == "u" and i + 5 < n:
+                try:
+                    out.extend(chr(int(raw[i + 2:i + 6], 16)).encode("utf-8"))
+                    i += 6
+                except ValueError:
+                    out.extend(ch.encode("utf-8"))
+                    i += 1
+            else:
+                out.extend(nxt.encode("utf-8"))
+                i += 2
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def read_antigravity_annotation(ag_home: Path, conv_id: str) -> dict:
+    ann = ag_home / "annotations" / f"{conv_id}.pbtxt"
+    if not ann.is_file():
+        return {"title": "", "archived": None}
+    try:
+        raw = ann.read_text("utf-8", errors="replace")
+    except OSError:
+        return {"title": "", "archived": None}
+    m_title = re.search(r'(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)"', raw)
+    title = decode_pbtxt_string(m_title.group(1)) if m_title else ""
+    m_arch = re.search(r"(?:^|\s)archived\s*:\s*(true|false)\b", raw)
+    archived = (m_arch.group(1) == "true") if m_arch else None
+    return {"title": title, "archived": archived}
+
+
+def load_antigravity_projects(ag_home: Path) -> dict[str, tuple[str, str]]:
+    projects = {}
+    proj_dir = ag_home.parent / "config" / "projects"
+    if not proj_dir.is_dir():
+        return projects
+    for file in proj_dir.glob("*.json"):
+        try:
+            obj = json.loads(file.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        pid = obj.get("id")
+        if not isinstance(pid, str) or not pid:
+            continue
+        name = str(obj.get("name") or "").strip()
+        folder = ""
+        resources = (obj.get("projectResources") or {}).get("resources") or []
+        if isinstance(resources, list):
+            for res in resources:
+                if isinstance(res, dict) and res.get("folderUri"):
+                    folder = file_uri_to_path(res["folderUri"])
+                    if folder:
+                        break
+        projects[pid] = (name, folder)
+    return projects
+
+
+def clean_antigravity_user_text(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.S)
+    if match:
+        return match.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S)
+    cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.S)
+    cleaned = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", cleaned, flags=re.S)
+    return cleaned.strip()
+
+
 def load_metadata(home):
+    if not home:
+        return []
+    home = Path(home)
+    state_path = home / "state_5.sqlite"
+    if not state_path.is_file():
+        return []
     names = {}
     index = home / "session_index.jsonl"
     if index.exists():
@@ -154,22 +303,142 @@ def load_metadata(home):
                         names[row["id"]] = row["thread_name"]
                 except (ValueError, KeyError):
                     continue
-    with connect(home / "state_5.sqlite", readonly=True) as db:
+    with connect(state_path, readonly=True) as db:
         projects = {r["id"]: r["name"] for r in db.execute("SELECT id,name FROM projects")}
         columns = {r["name"] for r in db.execute("PRAGMA table_info(threads)")}
         updated = "coalesce(nullif(updated_at_ms,0), updated_at * 1000) / 1000.0" if "updated_at_ms" in columns else "updated_at"
-        rows = list(db.execute(f"""SELECT id,title,cwd,rollout_path,{updated} AS updated_at,archived,first_user_message,
-            project_id,preview,source FROM threads WHERE source NOT LIKE '%subagent%'
-            AND coalesce(agent_path,'') IN ('','/root')"""))
-    return sorted((dict(r, title=display_title(names.get(r["id"], r["title"]), r["first_user_message"]),
-                        project=projects.get(r["project_id"], Path(r["cwd"]).name or "其他聊天"),
-                        updated=timestamp(r["updated_at"])) for r in rows), key=lambda r: r["updated"], reverse=True)
+        rows = list(
+            db.execute(
+                f"""SELECT id,title,cwd,rollout_path,{updated} AS updated_at,archived,first_user_message,
+            project_id,preview,source AS codex_source FROM threads WHERE source NOT LIKE '%subagent%'
+            AND coalesce(agent_path,'') IN ('','/root')"""
+            )
+        )
+    return sorted(
+        (
+            dict(
+                r,
+                title=display_title(names.get(r["id"], r["title"]), r["first_user_message"]),
+                project=projects.get(r["project_id"], Path(r["cwd"]).name or "其他聊天"),
+                updated=timestamp(r["updated_at"]),
+                source="codex",
+                project_id="",
+                last_user_input=0,
+                step_count=0,
+            )
+            for r in rows
+        ),
+        key=lambda r: r["updated"],
+        reverse=True,
+    )
+
+
+def load_antigravity_metadata(ag_home):
+    if not ag_home:
+        return []
+    ag_home = Path(ag_home)
+    summary_db = ag_home / "conversation_summaries.db"
+    if not summary_db.is_file():
+        return []
+    projects = load_antigravity_projects(ag_home)
+    with connect(summary_db, readonly=True) as db:
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(conversation_summaries)")}
+        if not columns:
+            return []
+        parent_filter = "coalesce(parent_conversation_id,'')=''" if "parent_conversation_id" in columns else "1=1"
+        depth_filter = "coalesce(nesting_depth,0)=0" if "nesting_depth" in columns else "1=1"
+        user_time_col = "last_user_input_time" if "last_user_input_time" in columns else "'' AS last_user_input_time"
+        step_col = "step_count" if "step_count" in columns else "0 AS step_count"
+        rows = list(
+            db.execute(
+                f"""SELECT conversation_id,title,preview,{step_col},last_modified_time,{user_time_col},
+                workspace_uris,project_id FROM conversation_summaries
+                WHERE {parent_filter} AND {depth_filter}"""
+            )
+        )
+        fts_meta = {}
+        try:
+            for r in db.execute(
+                "SELECT conversation_id,title,project,archived FROM conversations_fts WHERE chunk_index=-1"
+            ):
+                fts_meta[r["conversation_id"]] = dict(r)
+        except sqlite3.Error:
+            pass
+    result = []
+    brain = ag_home / "brain"
+    for r in rows:
+        cid = r["conversation_id"]
+        if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+            continue
+        fm = fts_meta.get(cid, {})
+        ann = read_antigravity_annotation(ag_home, cid)
+        raw_pid = str(r["project_id"] or "")
+        pid = raw_pid if ID_RE.fullmatch(raw_pid) else ""
+        proj_name, proj_folder = projects.get(raw_pid, ("", ""))
+        cwd = ""
+        raw_uris = r["workspace_uris"] or ""
+        if raw_uris:
+            try:
+                uris = json.loads(raw_uris)
+                if isinstance(uris, list):
+                    for uri in uris:
+                        cwd = file_uri_to_path(uri)
+                        if cwd:
+                            break
+            except ValueError:
+                pass
+        if not cwd:
+            cwd = proj_folder
+        project = proj_name or str(fm.get("project") or "").strip() or (Path(cwd).name if cwd else "") or "其他聊天"
+        title_raw = ann["title"] or r["title"] or fm.get("title") or ""
+        archived = int(ann["archived"]) if ann["archived"] is not None else int(bool(fm.get("archived", 0)))
+        logs = brain / cid / ".system_generated" / "logs"
+        transcript = logs / "transcript_full.jsonl"
+        if not transcript.is_file():
+            alt = logs / "transcript.jsonl"
+            transcript = alt if alt.is_file() else Path()
+        rollout_path = str(transcript) if transcript != Path() else ""
+        result.append(
+            {
+                "id": cid,
+                "title": display_title(title_raw, r["preview"] or ""),
+                "cwd": cwd,
+                "project": project,
+                "rollout_path": rollout_path,
+                "updated": timestamp(r["last_modified_time"]),
+                "archived": archived,
+                "first_user_message": r["preview"] or "",
+                "preview": r["preview"] or "",
+                "codex_source": "",
+                "source": "antigravity",
+                "project_id": pid,
+                "last_user_input": timestamp(r["last_user_input_time"]),
+                "step_count": int(r["step_count"] or 0),
+            }
+        )
+    result.sort(key=lambda item: item["updated"], reverse=True)
+    return result
+
+
+def load_all_metadata(home, antigravity_home=None, source="all"):
+    source = normalize_source(source)
+    rows = []
+    if source in ("all", "codex"):
+        rows.extend(load_metadata(home))
+    if source in ("all", "antigravity"):
+        rows.extend(load_antigravity_metadata(antigravity_home))
+    rows.sort(key=lambda r: r["updated"], reverse=True)
+    return rows
 
 
 def resolve_rollout(value, home):
+    if not value:
+        return None
     p = Path(value)
     if p.exists():
         return p
+    if not home:
+        return None
     name = p.name
     date = re.search(r"rollout-(\d{4})-(\d{2})-(\d{2})T", name)
     for root in (home / "sessions", home / "archived_sessions"):
@@ -195,7 +464,7 @@ def legacy_messages(path, offset=0):
             if not line.endswith(b"\n"):
                 if len(line) < 8 * 1024 * 1024:
                     break  # 下次从这条尚未写完的记录重读。
-                # ponytail: 超过8MiB的单条工具记录只跳过，不在内存里展开。
+                # 超过8MiB的单条工具记录只跳过，不在内存里展开。
                 while line and not line.endswith(b"\n"):
                     line = stream.readline(8 * 1024 * 1024)
                 yield stream.tell(), None
@@ -217,9 +486,55 @@ def legacy_messages(path, offset=0):
             yield stream.tell(), None
 
 
+def antigravity_messages(path, offset=0):
+    """忽略工具输出、系统提示和思考过程，只解析反重力用户提问与助手正文；支持追加中的不完整末行。"""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while True:
+            start = stream.tell()
+            line = stream.readline(8 * 1024 * 1024)
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                if len(line) < 8 * 1024 * 1024:
+                    break  # 下次从这条尚未写完的记录重读。
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(8 * 1024 * 1024)
+                yield stream.tell(), None
+                continue
+            match = re.search(rb'"type"\s*:\s*"(USER_INPUT|PLANNER_RESPONSE)"', line[:300])
+            if match:
+                try:
+                    obj = json.loads(line)
+                    kind = obj.get("type")
+                    step = obj.get("step_index")
+                    key = f"ag:{step}" if step is not None else hashlib.sha1((str(kind) + str(start)).encode()).hexdigest()
+                    stamp = timestamp(obj.get("created_at"))
+                    if kind == "USER_INPUT":
+                        text = clean_antigravity_user_text(obj.get("content", ""))
+                        if text:
+                            yield stream.tell(), (key, "user", text, stamp, "")
+                            continue
+                    elif kind == "PLANNER_RESPONSE":
+                        text = obj.get("content")
+                        if isinstance(text, str) and text.strip():
+                            phase = "" if obj.get("tool_calls") else "final_answer"
+                            yield stream.tell(), (key, "assistant", text, stamp, phase)
+                            continue
+                except (ValueError, KeyError, TypeError):
+                    pass
+            yield stream.tell(), None
+
+
 class Indexer:
-    def __init__(self, home=HOME, database=DATABASE):
-        self.home, self.database = Path(home), Path(database)
+    def __init__(self, home=_DEFAULT, database=DATABASE, antigravity_home=_DEFAULT):
+        if home is _DEFAULT:
+            self.home = HOME
+            self.antigravity_home = ANTIGRAVITY_HOME if antigravity_home is _DEFAULT else (Path(antigravity_home) if antigravity_home else None)
+        else:
+            self.home = Path(home) if home else None
+            self.antigravity_home = None if antigravity_home is _DEFAULT else (Path(antigravity_home) if antigravity_home else None)
+        self.database = Path(database)
         initialize(self.database)
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -236,19 +551,35 @@ class Indexer:
 
     def run(self):
         try:
-            metadata = load_metadata(self.home)
+            codex_meta = load_metadata(self.home)
+            ag_meta = load_antigravity_metadata(self.antigravity_home)
+            metadata = codex_meta + ag_meta
             self.status["total"] = len(metadata)
             with connect(self.database) as db:
                 for r in metadata:
-                    db.execute("""INSERT INTO threads(id,title,cwd,project,updated,archived,rollout) VALUES(?,?,?,?,?,?,?)
+                    db.execute(
+                        """INSERT INTO threads(id,title,cwd,project,updated,archived,rollout,source,project_id)
+                        VALUES(?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET title=excluded.title,cwd=excluded.cwd,project=excluded.project,
-                        updated=excluded.updated,archived=excluded.archived,rollout=excluded.rollout""",
-                        (r["id"], r["title"], r["cwd"], r["project"], r["updated"], r["archived"], r["rollout_path"]))
-                    put_entry(db, r["id"], "metadata", "meta", "\n".join([r["title"], r["project"], r["cwd"], r["first_user_message"], r["preview"]]))
-            history_path = self.home / "thread_history_1.sqlite"
-            history = connect(history_path, readonly=True) if history_path.exists() else None
+                        updated=excluded.updated,archived=excluded.archived,rollout=excluded.rollout,
+                        source=excluded.source,project_id=excluded.project_id""",
+                        (r["id"], r["title"], r["cwd"], r["project"], r["updated"], r["archived"], r["rollout_path"], r["source"], r["project_id"]),
+                    )
+                    put_entry(
+                        db,
+                        r["id"],
+                        "metadata",
+                        "meta",
+                        "\n".join([r["title"], r["project"], r["cwd"], r["first_user_message"], r["preview"]]),
+                    )
+            history_path = (self.home / "thread_history_1.sqlite") if self.home else None
+            history = connect(history_path, readonly=True) if history_path and history_path.is_file() else None
             try:
-                projections = {r["thread_id"]: r["next_rollout_byte_offset"] for r in history.execute("SELECT thread_id,next_rollout_byte_offset FROM thread_history_projection_state")} if history else {}
+                projections = (
+                    {r["thread_id"]: r["next_rollout_byte_offset"] for r in history.execute("SELECT thread_id,next_rollout_byte_offset FROM thread_history_projection_state")}
+                    if history
+                    else {}
+                )
                 with connect(self.database) as db:
                     for r in metadata:
                         if self.stop.is_set():
@@ -257,38 +588,71 @@ class Indexer:
                         try:
                             saved = db.execute("SELECT * FROM threads WHERE id=?", (r["id"],)).fetchone()
                             cursor = saved["native_cursor"]
-                            if history and r["id"] in projections:
-                                highest = history.execute("SELECT coalesce(max(updated_at_ordinal),-1) FROM thread_items WHERE thread_id=?", (r["id"],)).fetchone()[0]
-                                for item in history.execute("""SELECT item_id,item_type,item_json,created_at_ms FROM thread_items
-                                    WHERE thread_id=? AND updated_at_ordinal>? AND item_type IN ('userMessage','agentMessage')
-                                    ORDER BY updated_at_ordinal""", (r["id"], cursor)):
-                                    obj = json.loads(item["item_json"])
-                                    put_entry(db, r["id"], item["item_id"], "user" if item["item_type"] == "userMessage" else "assistant",
-                                              message_text(obj), timestamp(item["created_at_ms"]), obj.get("phase") or "")
-                                cursor = highest
-                            path = resolve_rollout(r["rollout_path"], self.home)
                             offset, signature = saved["file_offset"], saved["file_signature"]
-                            if path:
-                                stat = path.stat()
-                                new_signature = str(path.resolve()) + ":" + str(stat.st_ino)
-                                if stat.st_size < offset or (signature and signature != new_signature):
-                                    offset = 0
-                                offset = max(offset, min(projections.get(r["id"], 0), stat.st_size))
-                                if offset < stat.st_size:
-                                    last_commit = time.monotonic()
-                                    for end, message in legacy_messages(path, offset):
-                                        offset = end
-                                        if message:
-                                            put_entry(db, r["id"], *message)
-                                        if time.monotonic() - last_commit > 2:
-                                            db.execute("UPDATE threads SET file_offset=?,file_signature=?,native_cursor=? WHERE id=?", (offset, new_signature, cursor, r["id"]))
-                                            db.commit()
-                                            last_commit = time.monotonic()
-                                            if self.stop.is_set():
-                                                break
-                                signature = new_signature
-                            elif r["id"] not in projections:
-                                raise FileNotFoundError("旧聊天文件已不在原位置，暂只索引名称和首条消息")
+                            if r["source"] == "codex":
+                                if history and r["id"] in projections:
+                                    highest = history.execute("SELECT coalesce(max(updated_at_ordinal),-1) FROM thread_items WHERE thread_id=?", (r["id"],)).fetchone()[0]
+                                    for item in history.execute(
+                                        """SELECT item_id,item_type,item_json,created_at_ms FROM thread_items
+                                        WHERE thread_id=? AND updated_at_ordinal>? AND item_type IN ('userMessage','agentMessage')
+                                        ORDER BY updated_at_ordinal""",
+                                        (r["id"], cursor),
+                                    ):
+                                        obj = json.loads(item["item_json"])
+                                        put_entry(
+                                            db,
+                                            r["id"],
+                                            item["item_id"],
+                                            "user" if item["item_type"] == "userMessage" else "assistant",
+                                            message_text(obj),
+                                            timestamp(item["created_at_ms"]),
+                                            obj.get("phase") or "",
+                                        )
+                                    cursor = highest
+                                path = resolve_rollout(r["rollout_path"], self.home)
+                                if path:
+                                    stat = path.stat()
+                                    new_signature = str(path.resolve()) + ":" + str(stat.st_ino)
+                                    if stat.st_size < offset or (signature and signature != new_signature):
+                                        offset = 0
+                                    offset = max(offset, min(projections.get(r["id"], 0), stat.st_size))
+                                    if offset < stat.st_size:
+                                        last_commit = time.monotonic()
+                                        for end, message in legacy_messages(path, offset):
+                                            offset = end
+                                            if message:
+                                                put_entry(db, r["id"], *message)
+                                            if time.monotonic() - last_commit > 2:
+                                                db.execute("UPDATE threads SET file_offset=?,file_signature=?,native_cursor=? WHERE id=?", (offset, new_signature, cursor, r["id"]))
+                                                db.commit()
+                                                last_commit = time.monotonic()
+                                                if self.stop.is_set():
+                                                    break
+                                    signature = new_signature
+                                elif r["id"] not in projections:
+                                    raise FileNotFoundError("旧聊天文件已不在原位置，暂只索引名称和首条消息")
+                            else:
+                                path = Path(r["rollout_path"]) if r["rollout_path"] else None
+                                if path and path.is_file():
+                                    stat = path.stat()
+                                    new_signature = str(path.resolve()) + ":" + str(stat.st_ino)
+                                    if stat.st_size < offset or (signature and signature != new_signature):
+                                        offset = 0
+                                    if offset < stat.st_size:
+                                        last_commit = time.monotonic()
+                                        for end, message in antigravity_messages(path, offset):
+                                            offset = end
+                                            if message:
+                                                put_entry(db, r["id"], *message)
+                                            if time.monotonic() - last_commit > 2:
+                                                db.execute("UPDATE threads SET file_offset=?,file_signature=? WHERE id=?", (offset, new_signature, r["id"]))
+                                                db.commit()
+                                                last_commit = time.monotonic()
+                                                if self.stop.is_set():
+                                                    break
+                                    signature = new_signature
+                                elif r.get("step_count", 0) > 0:
+                                    raise FileNotFoundError("反重力对话记录文件暂不可读，暂只索引名称和摘要")
                             db.execute("UPDATE threads SET native_cursor=?,file_offset=?,file_signature=?,indexed=1 WHERE id=?", (cursor, offset, signature, r["id"]))
                             db.commit()
                         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -327,40 +691,50 @@ def indexed_last_chat(db, thread_id):
     return row[0] if row else 0
 
 
-def recent_threads(home, database, query="", project="", archived=False, favorites=False, page=0):
-    # Metadata comes from Codex now, not from the last full-text refresh. Read
-    # only message timestamps for the visible page, never the large message JSON.
-    rows = [r for r in load_metadata(home) if r["source"] != "exec"]
+def recent_threads(home, database, query="", project="", archived=False, favorites=False, page=0, source="all", antigravity_home=None):
+    # 直接读取本机 Codex 与反重力最新目录，新对话或改名不必等全文索引跑完。
+    source = normalize_source(source)
+    rows = [r for r in load_all_metadata(home, antigravity_home, source) if r.get("codex_source") != "exec"]
     projects = sorted({r["project"] for r in rows})
     terms = query_terms(query)
     results = []
     with connect(database, readonly=True) as db:
         flags = {r["id"]: (r["favorite"], r["indexed"]) for r in db.execute("SELECT id,favorite,indexed FROM threads")}
-        rows = [r for r in rows if (archived or not r["archived"]) and (not project or r["project"] == project)
-                and (not favorites or flags.get(r["id"], (0, 0))[0])
-                and all(t in normalize(r["title"]) for t in terms)]
-        history_path = home / "thread_history_1.sqlite"
+        rows = [
+            r
+            for r in rows
+            if (archived or not r["archived"])
+            and (not project or r["project"] == project)
+            and (not favorites or flags.get(r["id"], (0, 0))[0])
+            and all(t in normalize(r["title"]) for t in terms)
+        ]
+        history_path = (Path(home) / "thread_history_1.sqlite") if home else None
         history = None
         try:
-            if history_path.is_file():
+            if source in ("all", "codex") and history_path and history_path.is_file():
                 history = connect(history_path, readonly=True)
         except sqlite3.Error:
-            pass  # Keep the live list available if message projection is unavailable.
+            pass
         try:
             for row in rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-                item = {k: row[k] for k in ("id", "title", "cwd", "project", "updated", "archived")}
+                item = {k: row[k] for k in ("id", "title", "cwd", "project", "updated", "archived", "source", "project_id")}
                 item["favorite"], item["indexed"] = flags.get(row["id"], (0, 0))
                 item["last_chat"] = indexed_last_chat(db, row["id"])
-                if history:
+                if row["source"] == "codex" and history:
                     try:
-                        msg = history.execute("""SELECT coalesce(nullif(completed_at_ms,0),created_at_ms) AS stamp
+                        msg = history.execute(
+                            """SELECT coalesce(nullif(completed_at_ms,0),created_at_ms) AS stamp
                             FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage')
-                            ORDER BY rollout_ordinal DESC LIMIT 1""", (row["id"],)).fetchone()
+                            ORDER BY rollout_ordinal DESC LIMIT 1""",
+                            (row["id"],),
+                        ).fetchone()
                         if msg:
                             item["last_chat"] = max(item["last_chat"], timestamp(msg["stamp"]))
                     except sqlite3.Error:
                         history.close()
                         history = None
+                elif row["source"] == "antigravity":
+                    item["last_chat"] = max(item["last_chat"], row.get("last_user_input", 0))
                 results.append(item)
         finally:
             if history:
@@ -368,7 +742,8 @@ def recent_threads(home, database, query="", project="", archived=False, favorit
     return {"total": len(rows), "results": results, "terms": terms, "projects": projects}
 
 
-def search_threads(database, query="", project="", archived=True, favorites=False, page=0):
+def search_threads(database, query="", project="", archived=True, favorites=False, page=0, source="all"):
+    source = normalize_source(source)
     terms = query_terms(query)
     where, params = [], []
     for term in sorted(terms, key=len, reverse=True):
@@ -380,6 +755,9 @@ def search_threads(database, query="", project="", archived=True, favorites=Fals
             condition, value = contains_sql("norm", term)
             where.append(f"t.id IN (SELECT thread_id FROM search WHERE {condition})")
         params.append(value)
+    if source != "all":
+        where.append("t.source=?")
+        params.append(source)
     if project:
         where.append("t.project=?")
         params.append(project)
@@ -389,23 +767,32 @@ def search_threads(database, query="", project="", archived=True, favorites=Fals
         where.append("t.favorite=1")
     clause = " AND ".join(where) or "1=1"
     with connect(database, readonly=True) as db:
+        if source == "all":
+            projects = [r[0] for r in db.execute("SELECT DISTINCT project FROM threads ORDER BY project")]
+        else:
+            projects = [r[0] for r in db.execute("SELECT DISTINCT project FROM threads WHERE source=? ORDER BY project", (source,))]
         total = db.execute("SELECT count(*) FROM threads t WHERE " + clause, params).fetchone()[0]
-        # ponytail: 桌面个人库在当前候选中排序，超过1000个命中时改为SQL分页相关度排序。
         limit = " LIMIT 1000" if terms else " LIMIT 50 OFFSET " + str(page * 50)
         rows = db.execute("SELECT t.* FROM threads t WHERE " + clause + " ORDER BY updated DESC" + limit, params).fetchall()
         results = []
         for row in rows:
-            result = {k: row[k] for k in ("id", "title", "cwd", "project", "updated", "archived", "favorite", "indexed")}
+            result = {k: row[k] for k in ("id", "title", "cwd", "project", "updated", "archived", "favorite", "indexed", "source", "project_id")}
             result["last_chat"] = indexed_last_chat(db, row["id"])
             if terms:
-                # 旧命中不应被最近300条消息盖住。
                 clauses, values = zip(*(contains_sql("norm", t) for t in terms))
-                candidates = list(db.execute("SELECT role,phase,stamp,text,norm FROM entries WHERE thread_id=? AND (" + " OR ".join(clauses) + ") ORDER BY stamp DESC LIMIT 80", (row["id"], *values)))
+                candidates = list(
+                    db.execute(
+                        "SELECT role,phase,stamp,text,norm FROM entries WHERE thread_id=? AND (" + " OR ".join(clauses) + ") ORDER BY stamp DESC LIMIT 80",
+                        (row["id"], *values),
+                    )
+                )
             else:
                 candidates = list(db.execute("SELECT role,phase,stamp,text,norm FROM entries WHERE thread_id=? ORDER BY stamp DESC LIMIT 1", (row["id"],)))
+
             def score(c):
                 hits = sum(t in c["norm"] for t in terms)
                 return hits * 10 + (3 if c["role"] == "assistant" and c["phase"] == "final_answer" else 0) + (1 if c["role"] != "meta" else 0)
+
             best = max(candidates, key=score) if candidates else None
             result["snippet"] = excerpt(best["text"], terms) if best else "正在整理这条聊天的历史消息…"
             result["role"] = best["role"] if best else "meta"
@@ -413,18 +800,26 @@ def search_threads(database, query="", project="", archived=True, favorites=Fals
             result["score"] = title_hits * 30 + (score(best) if best and terms else 0)
             results.append(result)
     results.sort(key=lambda r: (r["score"], r["updated"]), reverse=True)
-    return {"total": total, "results": results[page * 50:(page + 1) * 50] if terms else results, "terms": terms, "candidate_cap": 1000}
+    return {
+        "total": total,
+        "results": results[page * 50:(page + 1) * 50] if terms else results,
+        "terms": terms,
+        "candidate_cap": 1000,
+        "projects": projects,
+    }
 
 
-def detail(database, thread_id, query="", all_messages=False, before=0, home=None):
+def detail(database, thread_id, query="", all_messages=False, before=0, home=None, antigravity_home=None):
     terms = query_terms(query)
     with connect(database, readonly=True) as db:
-        thread = db.execute("SELECT id,title,cwd,project,updated,archived,favorite FROM threads WHERE id=?", (thread_id,)).fetchone()
+        thread = db.execute("SELECT id,title,cwd,project,updated,archived,favorite,source,project_id FROM threads WHERE id=?", (thread_id,)).fetchone()
         if not thread:
-            current = next((r for r in load_metadata(home) if r["id"] == thread_id), None) if home and ID_RE.fullmatch(thread_id) else None
+            current = None
+            if ID_RE.fullmatch(thread_id):
+                current = next((r for r in load_all_metadata(home, antigravity_home) if r["id"] == thread_id), None)
             if not current:
                 raise ValueError("找不到这条聊天，请更新记录后再试")
-            thread = {k: current[k] for k in ("id", "title", "cwd", "project", "updated", "archived")}
+            thread = {k: current[k] for k in ("id", "title", "cwd", "project", "updated", "archived", "source", "project_id")}
             thread["favorite"] = 0
         where, values = ["thread_id=?", "role!='meta'"], [thread_id]
         if terms and not all_messages:
@@ -434,7 +829,10 @@ def detail(database, thread_id, query="", all_messages=False, before=0, home=Non
         if before:
             where.append("id<?")
             values.append(before)
-        messages = [dict(r) for r in db.execute("SELECT id,role,phase,stamp,text FROM entries WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT 51", values)]
+        messages = [
+            dict(r)
+            for r in db.execute("SELECT id,role,phase,stamp,text FROM entries WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT 51", values)
+        ]
         more = len(messages) > 50
         messages = messages[:50]
         for message in messages:
@@ -450,8 +848,28 @@ def open_chat(thread_id):
     os.startfile("codex://threads/" + thread_id)
 
 
+def antigravity_open_url(project_id=""):
+    if isinstance(project_id, str) and ID_RE.fullmatch(project_id):
+        return "antigravity://open?project=" + project_id
+    return "antigravity://open"
+
+
+def open_antigravity_chat(thread_id, project_id=""):
+    if not isinstance(thread_id, str) or not ID_RE.fullmatch(thread_id):
+        raise ValueError("聊天ID格式不正确")
+    os.startfile(antigravity_open_url(project_id))
+
+
+def find_agy_cli():
+    for name in ("agy", "agy.exe", "agy.cmd"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return None
+
+
 def local_project_folder(value):
-    # Codex commonly records an extended-length drive path (\\?\F:\...).
+    # Codex commonly records an extended-length drive path (\\?\D:\...).
     # Normalize only this drive form; never convert UNC or device paths.
     def plain_drive(text):
         if text.startswith("\\\\?\\") and re.match(r"^[A-Za-z]:[\\/]", text[4:]):
@@ -471,9 +889,12 @@ def local_project_folder(value):
 def cli_command(home, thread_id, terminal, codex):
     if not isinstance(thread_id, str) or not ID_RE.fullmatch(thread_id):
         raise ValueError("聊天ID格式不正确")
-    with connect(home / "state_5.sqlite", readonly=True) as db:
-        row = db.execute("""SELECT cwd FROM threads WHERE id=? AND source NOT LIKE '%subagent%'
-            AND coalesce(agent_path,'') IN ('','/root')""", (thread_id,)).fetchone()
+    with connect(Path(home) / "state_5.sqlite", readonly=True) as db:
+        row = db.execute(
+            """SELECT cwd FROM threads WHERE id=? AND source NOT LIKE '%subagent%'
+            AND coalesce(agent_path,'') IN ('','/root')""",
+            (thread_id,),
+        ).fetchone()
     if not row:
         raise ValueError("这条对话不在当前电脑的 Codex 记录里")
     folder = local_project_folder(row["cwd"])
@@ -481,8 +902,50 @@ def cli_command(home, thread_id, terminal, codex):
         raise ValueError("原目录不适合直接传给 Windows 终端；未启动 CLI")
     if not terminal.is_file() or not codex.is_file():
         raise ValueError("找不到已安装的 Windows 终端或 Codex CLI")
-    return [str(terminal), "-w", "CodexChats", "new-tab", "-d", str(folder), "--title", "Codex CLI",
-            str(codex), "resume", "-C", str(folder), thread_id]
+    return [
+        str(terminal),
+        "-w",
+        "CodexChats",
+        "new-tab",
+        "-d",
+        str(folder),
+        "--title",
+        "Codex CLI",
+        str(codex),
+        "resume",
+        "-C",
+        str(folder),
+        thread_id,
+    ]
+
+
+def antigravity_cli_command(ag_home, thread_id, terminal, agy):
+    if not isinstance(thread_id, str) or not ID_RE.fullmatch(thread_id):
+        raise ValueError("聊天ID格式不正确")
+    item = next((r for r in load_antigravity_metadata(ag_home) if r["id"] == thread_id), None)
+    if not item:
+        raise ValueError("这条对话不在当前电脑的反重力记录里")
+    if item["cwd"]:
+        folder = local_project_folder(item["cwd"])
+    else:
+        folder = Path.home()
+    if ";" in str(folder) or "%" in str(folder):
+        raise ValueError("原目录不适合直接传给 Windows 终端；未启动 CLI")
+    if not terminal.is_file() or not agy or not Path(agy).is_file():
+        raise ValueError("本机未安装 Antigravity CLI (agy)，请使用“打开 Antigravity”在桌面端查看")
+    return [
+        str(terminal),
+        "-w",
+        "AntigravityChats",
+        "new-tab",
+        "-d",
+        str(folder),
+        "--title",
+        "Antigravity CLI",
+        str(agy),
+        "--conversation",
+        thread_id,
+    ]
 
 
 def open_cli_chat(home, thread_id):
@@ -492,9 +955,18 @@ def open_cli_chat(home, thread_id):
     subprocess.Popen(argv, env=dict(os.environ, CODEX_HOME=str(home)))
 
 
+def open_antigravity_cli_chat(ag_home, thread_id):
+    local = Path(os.environ["LOCALAPPDATA"])
+    agy = find_agy_cli()
+    argv = antigravity_cli_command(ag_home, thread_id, local / "Microsoft/WindowsApps/wt.exe", agy)
+    subprocess.Popen(argv)
+
+
 def show_window(url):
-    edges = [Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
-             Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Microsoft/Edge/Application/msedge.exe"]
+    edges = [
+        Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
     edge = next((p for p in edges if p.exists()), None)
     if edge:
         subprocess.Popen([str(edge), "--app=" + url, "--window-size=1260,840"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -514,9 +986,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def authorized(self):
         port = self.server.server_port
@@ -533,29 +1011,87 @@ class Handler(BaseHTTPRequestHandler):
         self.server.last_active = time.monotonic()
         return True
 
+    def _ag_home(self):
+        return getattr(self.server.indexer, "antigravity_home", None)
+
+    def _database(self):
+        return getattr(self.server.indexer, "database", DATABASE)
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/":
             if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
                 return self.send({"error": "地址不匹配"}, 403)
-            html = (ROOT / "index.html").read_text("utf-8").replace("<!-- SESSION_TOKEN -->", '<meta name="finder-token" content="' + self.server.token + '">')
+            html = (ROOT / "index.html").read_text("utf-8").replace(
+                "<!-- SESSION_TOKEN -->", '<meta name="finder-token" content="' + self.server.token + '">'
+            )
             return self.send(html.encode("utf-8"), content_type="text/html; charset=utf-8")
         if not self.authorized():
             return
         query = urllib.parse.parse_qs(parsed.query)
         get = lambda key, default="": query.get(key, [default])[0]
+        db_path = self._database()
         try:
             if parsed.path == "/api/status":
-                with connect(readonly=True) as db:
-                    projects = [r[0] for r in db.execute("SELECT DISTINCT project FROM threads ORDER BY project")]
-                    count = db.execute("SELECT count(*) FROM threads").fetchone()[0]
-                self.send(dict(self.server.indexer.status, projects=projects, chats=count, version="1.0", index_path=str(DATABASE)))
+                source = normalize_source(get("source", "all"))
+                with connect(db_path, readonly=True) as db:
+                    if source == "all":
+                        projects = [r[0] for r in db.execute("SELECT DISTINCT project FROM threads ORDER BY project")]
+                    else:
+                        projects = [r[0] for r in db.execute("SELECT DISTINCT project FROM threads WHERE source=? ORDER BY project", (source,))]
+                    counts = dict(db.execute("SELECT source, count(*) FROM threads GROUP BY source").fetchall())
+                codex_chats = int(counts.get("codex", 0))
+                ag_chats = int(counts.get("antigravity", 0))
+                self.send(
+                    dict(
+                        self.server.indexer.status,
+                        projects=projects,
+                        chats=codex_chats + ag_chats,
+                        codex_chats=codex_chats,
+                        antigravity_chats=ag_chats,
+                        agy_cli_available=bool(find_agy_cli()),
+                        version="1.1",
+                        index_path=str(db_path),
+                    )
+                )
             elif parsed.path == "/api/recent":
-                self.send(recent_threads(self.server.indexer.home, DATABASE, get("q"), get("project"), get("archived") == "1", get("favorites") == "1", min(99, max(0, int(get("page", "0"))))))
+                self.send(
+                    recent_threads(
+                        self.server.indexer.home,
+                        db_path,
+                        get("q"),
+                        get("project"),
+                        get("archived") == "1",
+                        get("favorites") == "1",
+                        min(99, max(0, int(get("page", "0")))),
+                        source=get("source", "all"),
+                        antigravity_home=self._ag_home(),
+                    )
+                )
             elif parsed.path == "/api/search":
-                self.send(search_threads(DATABASE, get("q"), get("project"), get("archived", "1") == "1", get("favorites") == "1", min(19, max(0, int(get("page", "0"))))))
+                self.send(
+                    search_threads(
+                        db_path,
+                        get("q"),
+                        get("project"),
+                        get("archived", "1") == "1",
+                        get("favorites") == "1",
+                        min(19, max(0, int(get("page", "0")))),
+                        source=get("source", "all"),
+                    )
+                )
             elif parsed.path == "/api/thread":
-                self.send(detail(DATABASE, get("id"), get("q"), get("all") == "1", max(0, int(get("before", "0"))), home=self.server.indexer.home))
+                self.send(
+                    detail(
+                        db_path,
+                        get("id"),
+                        get("q"),
+                        get("all") == "1",
+                        max(0, int(get("before", "0"))),
+                        home=self.server.indexer.home,
+                        antigravity_home=self._ag_home(),
+                    )
+                )
             else:
                 self.send({"error": "没有这个接口"}, 404)
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -564,6 +1100,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
+        db_path = self._database()
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 <= length <= 4096:
@@ -584,26 +1121,54 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(thread_id, str) or not ID_RE.fullmatch(thread_id):
                 raise ValueError("请选择一条聊天")
             if path == "/api/open-cli":
-                open_cli_chat(self.server.indexer.home, thread_id)
-                return self.send({"ok": True})
-            if path == "/api/open":
-                detail(DATABASE, thread_id, home=self.server.indexer.home)
-                open_chat(thread_id)
-                return self.send({"ok": True})
-            if path == "/api/folder":
-                data = detail(DATABASE, thread_id, home=self.server.indexer.home)
-                os.startfile(str(local_project_folder(data["thread"]["cwd"])))
-                return self.send({"ok": True})
-            with connect() as db:
-                row = db.execute("SELECT cwd FROM threads WHERE id=?", (thread_id,)).fetchone()
-                if not row:
-                    raise ValueError("这条聊天不存在")
-                if path == "/api/favorite":
-                    db.execute("UPDATE threads SET favorite=? WHERE id=?", (int(bool(data.get("value"))), thread_id))
+                info = detail(db_path, thread_id, home=self.server.indexer.home, antigravity_home=self._ag_home())
+                if info["thread"]["source"] == "antigravity":
+                    open_antigravity_cli_chat(self._ag_home(), thread_id)
                 else:
-                    self.send({"error": "没有这个接口"}, 404)
-                    return
-            self.send({"ok": True})
+                    open_cli_chat(self.server.indexer.home, thread_id)
+                return self.send({"ok": True, "source": info["thread"]["source"]})
+            if path == "/api/open":
+                info = detail(db_path, thread_id, home=self.server.indexer.home, antigravity_home=self._ag_home())
+                thread = info["thread"]
+                if thread["source"] == "antigravity":
+                    open_antigravity_chat(thread_id, thread.get("project_id", ""))
+                    return self.send({"ok": True, "source": "antigravity", "direct": False, "title": thread["title"]})
+                open_chat(thread_id)
+                return self.send({"ok": True, "source": "codex", "direct": True, "title": thread["title"]})
+            if path == "/api/folder":
+                info = detail(db_path, thread_id, home=self.server.indexer.home, antigravity_home=self._ag_home())
+                if not info["thread"]["cwd"]:
+                    raise ValueError("这条对话未关联本机项目目录")
+                os.startfile(str(local_project_folder(info["thread"]["cwd"])))
+                return self.send({"ok": True})
+            if path == "/api/favorite":
+                fav = int(bool(data.get("value")))
+                with connect(db_path) as db:
+                    row = db.execute("SELECT id FROM threads WHERE id=?", (thread_id,)).fetchone()
+                    if row:
+                        db.execute("UPDATE threads SET favorite=? WHERE id=?", (fav, thread_id))
+                    else:
+                        live = next((r for r in load_all_metadata(self.server.indexer.home, self._ag_home()) if r["id"] == thread_id), None)
+                        if not live:
+                            raise ValueError("这条聊天不存在")
+                        db.execute(
+                            """INSERT INTO threads(id,title,cwd,project,updated,archived,favorite,rollout,source,project_id)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                live["id"],
+                                live["title"],
+                                live["cwd"],
+                                live["project"],
+                                live["updated"],
+                                live["archived"],
+                                fav,
+                                live["rollout_path"],
+                                live["source"],
+                                live["project_id"],
+                            ),
+                        )
+                return self.send({"ok": True})
+            self.send({"error": "没有这个接口"}, 404)
         except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
             self.send({"error": str(exc)[:250]}, 400)
 
@@ -616,7 +1181,8 @@ def running_instance():
             return None
         req = urllib.request.Request(info["url"] + "api/status", headers={"X-Project-Finder-Token": info["token"]})
         with urllib.request.urlopen(req, timeout=1) as response:
-            if json.load(response).get("version") == "1.0":
+            version = str(json.load(response).get("version", ""))
+            if version.startswith("1."):
                 return info
     except (OSError, ValueError, KeyError):
         pass
@@ -628,6 +1194,7 @@ def acquire_instance():
     if os.name != "nt":
         return True
     import ctypes
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = ctypes.c_void_p
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
@@ -679,6 +1246,7 @@ def main():
         logging.error("local port %s could not be bound: %s", PORT, type(exc).__name__)
         if os.name == "nt":
             import ctypes
+
             ctypes.windll.user32.MessageBoxW(None, f"本机端口 {PORT} 当前不可用。未改动其他程序，请稍后重新启动CodeX 项目查找器。", "CodeX 项目查找器", 0)
         return
     server.daemon_threads = True
@@ -691,12 +1259,14 @@ def main():
     indexer.start()
     if args.open:
         show_window(url)
+
     def idle_watch():
         while not indexer.stop.wait(30):
             if time.monotonic() - server.last_active > 300 and not indexer.status["running"]:
                 indexer.stop.set()
                 server.shutdown()
                 return
+
     threading.Thread(target=idle_watch, daemon=True).start()
     try:
         server.serve_forever()
