@@ -2,6 +2,14 @@
 
 [中文](#中文) | [English](#english)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0A66C2.svg)](https://github.com/jkdodin2003/codex-session-finder/releases/latest)
+[![Supported Agents](https://img.shields.io/badge/Supports-OpenAI%20Codex%20%7C%20Google%20Antigravity%20(Gemini)-success.svg)](#中文)
+[![Local First](https://img.shields.io/badge/Privacy-100%25%20Local%20Read--Only%20SQLite%20FTS5-orange.svg)](#数据与隐私)
+
+> **Windows 本地双引擎历史会话秒搜神器**：同时检索 **OpenAI Codex** 与 **Google Antigravity（Gemini）** 的全部历史对话正文（支持单字/短词 FTS5 全文搜索），一键跳回原桌面会话或在 Windows Terminal 里直接 `codex resume` / `agy` 接续！
+> **Local full-text history search & session resume for OpenAI Codex and Google Antigravity (Gemini) on Windows — SQLite FTS5 trigram search down to a single character, read-only & 100% local.**
+
 ## 中文
 
 CodeX 项目查找器是一款 Windows 本地工具，帮你同时找回保存在本机的 **Codex** 与 **Google Antigravity（Gemini 反重力）** 对话。项目多、聊天多时，有些较早的对话可能不容易在原界面里找到：可以在这里按来源、项目目录、标题或对话正文搜索，再打开原对话或原项目目录继续工作。
@@ -81,6 +89,13 @@ Initial indexing may take time. Select full-text search for message contents. Mi
 Only locally available records can be searched. Common key patterns (`sk-...`, `gh..._`, `github_pat_...`, `AIza...`, Bearer tokens) are masked in the UI on a best-effort basis, not as a comprehensive secret scanner. The index is not a full backup. Future Codex or Antigravity data format changes may require updates.
 
 Run `python -X utf8 selfcheck.py` for isolated checks using synthetic data. Contributions and feedback are welcome.
+
+## More Open-Source Developer Tools (`jkdodin2003`)
+
+- **[`win-mac-lan-desk`](https://github.com/jkdodin2003/win-mac-lan-desk)** — Windows + macOS 纯局域网键鼠共享 & 微信图片/截图/文件跨机剪贴板一键套件（Deskflow + SyncClipboard）
+- **[`ai-ics-guide`](https://github.com/jkdodin2003/ai-ics-guide)** — AI 工控实战向导桌面软件（Tauri v2），覆盖 PLC / HMI / EPLAN / AutoCAD AI 工作流
+
+**Keywords**: `OpenAI Codex Session Search`, `Codex History Browser`, `Codex CLI Resume`, `Google Antigravity Search`, `Gemini Chat History`, `SQLite FTS5`, `CodeX 历史对话搜索`, `Antigravity 对话查找`.
 
 ## License
 
